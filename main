@@ -1,0 +1,890 @@
+local env = (getgenv and getgenv()) or _G
+if env.SilentAimCleanup then pcall(env.SilentAimCleanup) end
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+
+local okLib, WindUI = pcall(function()
+    return loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+end)
+if not okLib or not WindUI then
+    warn("WindUI failed to load")
+    return
+end
+
+local CONFIG = {
+    SilentAim = true,
+    FOV_PIXELS = 150,
+    WallCheck = true,
+    FriendCheck = true,
+    ShowNames = true,
+    ShowTracers = true,
+    NameBehindWalls = true,
+    NoSpread = false,
+    NoRecoil = false,
+    FullAuto = false,
+    FireRatePct = 100, -- 100 = gun's stock fire rate
+    AutoReload = false,
+    FastReload = false,
+    ReloadAnimSpeed = 8,
+    InfStamina = false,
+    CarSpeed = false,
+    CarMaxSpeed = 400, -- studs/s cap for forward boost
+    CarAccel = 250,    -- studs/s^2 at full ramp
+    CarBrake = 4,      -- decay rate on S, higher = harder stop
+}
+
+local ManualFriends = {
+    -- ["TheirUserName"] = true,
+}
+
+local conns = {}
+local function bind(signal, fn)
+    local c = signal:Connect(fn)
+    table.insert(conns, c)
+    return c
+end
+
+-- FOV visuals
+local old = LocalPlayer.PlayerGui:FindFirstChild("SilentAimFOV")
+if old then old:Destroy() end
+
+local fovGui = Instance.new("ScreenGui")
+fovGui.Name = "SilentAimFOV"
+fovGui.ResetOnSpawn = false
+fovGui.IgnoreGuiInset = true
+fovGui.Parent = LocalPlayer.PlayerGui
+
+local tracerHolder = Instance.new("Frame")
+tracerHolder.BackgroundTransparency = 1
+tracerHolder.Size = UDim2.fromScale(1, 1)
+tracerHolder.ZIndex = 1
+tracerHolder.Parent = fovGui
+
+local fovCircle = Instance.new("Frame")
+fovCircle.BackgroundTransparency = 1
+fovCircle.BorderSizePixel = 0
+fovCircle.Size = UDim2.fromOffset(CONFIG.FOV_PIXELS * 2, CONFIG.FOV_PIXELS * 2)
+fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+fovCircle.ZIndex = 2
+fovCircle.Parent = fovGui
+Instance.new("UICorner", fovCircle).CornerRadius = UDim.new(1, 0)
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(255, 255, 255)
+stroke.Thickness = 1.2
+stroke.Transparency = 0.3
+stroke.Parent = fovCircle
+
+local dot = Instance.new("Frame")
+dot.Size = UDim2.fromOffset(8, 8)
+dot.AnchorPoint = Vector2.new(0.5, 0.5)
+dot.BackgroundColor3 = Color3.fromRGB(255, 50, 50)
+dot.BorderSizePixel = 0
+dot.Visible = false
+dot.ZIndex = 3
+dot.Parent = fovGui
+Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+
+-- state
+local esp = {}
+local tracers = {}
+local visCache = {}
+
+-- friends
+local friendSet = {}
+local function isFriend(player)
+    if ManualFriends[player.Name] then return true end
+    return friendSet[player.UserId] == true
+end
+
+local function refreshFriends()
+    local ok, pages = pcall(function()
+        return Players:GetFriendsAsync(LocalPlayer.UserId)
+    end)
+    if not ok or not pages then return end
+    friendSet = {}
+    while true do
+        for _, item in ipairs(pages:GetCurrentPage()) do
+            friendSet[item.Id] = true
+        end
+        if pages.IsFinished then break end
+        if not pcall(function() pages:AdvanceToNextPageAsync() end) then break end
+    end
+end
+task.spawn(refreshFriends)
+
+-- wall check
+local rayParams = RaycastParams.new()
+pcall(function() rayParams.FilterType = Enum.RaycastFilterType.Exclude end)
+rayParams.IgnoreWater = true
+
+local function isVisible(head, from)
+    if not CONFIG.WallCheck then return true end
+    local char = head.Parent
+    if not char then return false end
+
+    local player = Players:GetPlayerFromCharacter(char)
+    local now = os.clock()
+    if player then
+        local cached = visCache[player]
+        if cached and now - cached.t < 0.05 then
+            return cached.vis
+        end
+    end
+
+    local exclude = {}
+    if LocalPlayer.Character then table.insert(exclude, LocalPlayer.Character) end
+    table.insert(exclude, char)
+    rayParams.FilterDescendantsInstances = exclude
+
+    local origin = from or Camera.CFrame.Position
+    local vis = false
+    for _, name in ipairs({ "Head", "HumanoidRootPart", "UpperTorso", "Torso" }) do
+        local part = char:FindFirstChild(name)
+        if part then
+            local hit = workspace:Raycast(origin, part.Position - origin, rayParams)
+            if not hit then
+                vis = true
+                break
+            end
+        end
+    end
+
+    if player then visCache[player] = { t = now, vis = vis } end
+    return vis
+end
+
+local function isAlive(player)
+    local char = player.Character
+    if not char or not char.Parent then return false end
+    local hum = char:FindFirstChildWhichIsA("Humanoid")
+    local head = char:FindFirstChild("Head")
+    if not hum or not head then return false end
+    if hum.Health <= 0 then return false end
+    return true, head, hum
+end
+
+local function clearEntry(player)
+    visCache[player] = nil
+    local e = esp[player]
+    if e then
+        if e.bb then e.bb:Destroy() end
+        esp[player] = nil
+    end
+    local t = tracers[player]
+    if t then
+        t:Destroy()
+        tracers[player] = nil
+    end
+end
+
+-- death watchers
+local watched = {}
+local function watchCharacter(player, char)
+    if watched[char] then return end
+    watched[char] = true
+    task.spawn(function()
+        local hum = char:WaitForChild("Humanoid", 10)
+        if not hum then return end
+        local dead = false
+        local function onDeath()
+            if dead then return end
+            dead = true
+            clearEntry(player)
+        end
+        hum.Died:Connect(onDeath)
+        hum.HealthChanged:Connect(function(h)
+            if h <= 0 then onDeath() end
+        end)
+    end)
+end
+
+local function hookPlayer(player)
+    if player == LocalPlayer then return end
+    bind(player.CharacterAdded, function(char)
+        watchCharacter(player, char)
+    end)
+    if player.Character then watchCharacter(player, player.Character) end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do hookPlayer(p) end
+bind(Players.PlayerAdded, function(p)
+    hookPlayer(p)
+    task.spawn(refreshFriends)
+end)
+bind(Players.PlayerRemoving, function(p)
+    clearEntry(p)
+end)
+
+-- targets
+local function collectCandidates()
+    local mousePos = UserInputService:GetMouseLocation()
+    local list = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local alive, head = isAlive(player)
+            if alive then
+                local screenPos, onScreen = Camera:WorldToViewportPoint(head.Position)
+                if onScreen then
+                    local sp = Vector2.new(screenPos.X, screenPos.Y)
+                    local dist = (sp - mousePos).Magnitude
+                    if dist <= CONFIG.FOV_PIXELS then
+                        table.insert(list, { player = player, head = head, screen = sp, dist = dist })
+                    end
+                end
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    return list, mousePos
+end
+
+local function getTarget()
+    local list = collectCandidates()
+    for _, c in ipairs(list) do
+        if not (CONFIG.FriendCheck and isFriend(c.player)) and isVisible(c.head) then
+            return c
+        end
+    end
+end
+
+-- name ESP
+local function makeBillboard(head, text)
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "SilentAimNameESP"
+    bb.Size = UDim2.fromOffset(220, 26)
+    bb.StudsOffset = Vector3.new(0, 2.3, 0)
+    bb.AlwaysOnTop = true
+    bb.MaxDistance = 1000
+    bb.Parent = head
+
+    local label = Instance.new("TextLabel")
+    label.Name = "Name"
+    label.Size = UDim2.fromScale(1, 1)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 14
+    label.TextStrokeTransparency = 0.4
+    label.Text = text
+    label.Parent = bb
+    return bb
+end
+
+local function updateESP(list, visMap)
+    local seen = {}
+    for _, c in ipairs(list) do
+        local vis = visMap[c.player]
+        if CONFIG.NameBehindWalls or vis then
+            seen[c.player] = true
+            local entry = esp[c.player]
+            if not entry or not entry.bb.Parent then
+                local bb = makeBillboard(c.head, c.player.DisplayName)
+                esp[c.player] = { bb = bb, label = bb:FindFirstChild("Name") }
+                entry = esp[c.player]
+            end
+            if entry.label then
+                local friend = isFriend(c.player)
+                entry.label.Text = c.player.DisplayName .. (friend and "  [F]" or "")
+                if friend then
+                    entry.label.TextColor3 = Color3.fromRGB(110, 195, 255)
+                elseif vis then
+                    entry.label.TextColor3 = Color3.fromRGB(255, 255, 255)
+                else
+                    entry.label.TextColor3 = Color3.fromRGB(255, 85, 85)
+                end
+            end
+        end
+    end
+    for player, entry in pairs(esp) do
+        if not seen[player] then
+            if entry.bb then entry.bb:Destroy() end
+            esp[player] = nil
+        end
+    end
+end
+
+local function clearESP()
+    for player, entry in pairs(esp) do
+        if entry.bb then entry.bb:Destroy() end
+        esp[player] = nil
+    end
+end
+
+-- tracers
+local function updateTracers(list, visMap, mousePos)
+    local seen = {}
+    for _, c in ipairs(list) do
+        local vis = visMap[c.player]
+        if CONFIG.NameBehindWalls or vis then
+            seen[c.player] = true
+            local frame = tracers[c.player]
+            if not frame then
+                frame = Instance.new("Frame")
+                frame.AnchorPoint = Vector2.new(0.5, 0.5)
+                frame.BorderSizePixel = 0
+                frame.ZIndex = 1
+                frame.Parent = tracerHolder
+                tracers[c.player] = frame
+            end
+            local delta = c.screen - mousePos
+            local length = math.max(delta.Magnitude, 1)
+            frame.Position = UDim2.fromOffset(mousePos.X + delta.X * 0.5, mousePos.Y + delta.Y * 0.5)
+            frame.Size = UDim2.fromOffset(length, 1.5)
+            frame.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+            local valid = vis and not (CONFIG.FriendCheck and isFriend(c.player))
+            if valid then
+                frame.BackgroundColor3 = Color3.fromRGB(255, 60, 60)
+                frame.BackgroundTransparency = 0.3
+            else
+                frame.BackgroundColor3 = Color3.fromRGB(255, 185, 80)
+                frame.BackgroundTransparency = 0.6
+            end
+        end
+    end
+    for player, frame in pairs(tracers) do
+        if not seen[player] then
+            frame:Destroy()
+            tracers[player] = nil
+        end
+    end
+end
+
+local function clearTracers()
+    for player, frame in pairs(tracers) do
+        frame:Destroy()
+        tracers[player] = nil
+    end
+end
+
+bind(RunService.RenderStepped, function()
+    Camera = workspace.CurrentCamera
+    local list, mousePos = collectCandidates()
+    fovCircle.Position = UDim2.fromOffset(mousePos.X, mousePos.Y)
+
+    local visMap = {}
+    for _, c in ipairs(list) do
+        visMap[c.player] = isVisible(c.head)
+    end
+
+    if CONFIG.ShowNames then updateESP(list, visMap) else clearESP() end
+    if CONFIG.ShowTracers then updateTracers(list, visMap, mousePos) else clearTracers() end
+
+    local target
+    if CONFIG.SilentAim then
+        for _, c in ipairs(list) do
+            if not (CONFIG.FriendCheck and isFriend(c.player)) and visMap[c.player] then
+                target = c
+                break
+            end
+        end
+    end
+
+    if target then
+        dot.Visible = true
+        dot.Position = UDim2.fromOffset(target.screen.X, target.screen.Y)
+        stroke.Color = Color3.fromRGB(255, 50, 50)
+    else
+        dot.Visible = false
+        stroke.Color = Color3.fromRGB(255, 255, 255)
+    end
+end)
+
+-- car: W = ramped forward boost, S = hard brake
+local carRamp = 0
+local function carStep(char, dt)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local seat = hum and hum.SeatPart
+    if not (seat and seat:IsA("VehicleSeat")) then
+        carRamp = 0
+        return
+    end
+
+    local typing = UserInputService:GetFocusedTextBox() ~= nil
+    local w = not typing and (UserInputService:IsKeyDown(Enum.KeyCode.W) or seat.Throttle == 1)
+    local s = not typing and (UserInputService:IsKeyDown(Enum.KeyCode.S) or seat.Throttle == -1)
+
+    local vel = seat.AssemblyLinearVelocity
+    local look = seat.CFrame.LookVector
+    local fwd = vel:Dot(look)
+
+    -- brake: exponential decay on horizontal velocity, Y untouched, game handles reverse below 3 studs/s
+    if s and not w and fwd > 3 then
+        carRamp = 0
+        local k = math.max(0, 1 - CONFIG.CarBrake * dt)
+        seat.AssemblyLinearVelocity = Vector3.new(vel.X * k, vel.Y, vel.Z * k)
+        return
+    end
+
+    if w and not s then
+        carRamp = math.min(1, carRamp + dt / 1.2)
+        if fwd >= 0 and fwd < CONFIG.CarMaxSpeed then
+            local add = math.min(CONFIG.CarAccel * carRamp * dt, CONFIG.CarMaxSpeed - fwd)
+            seat.AssemblyLinearVelocity = vel + look * add
+        end
+    else
+        carRamp = math.max(0, carRamp - dt * 2)
+    end
+end
+
+-- no spread, layer 2: zero spread-named values/attributes on the equipped tool
+local spreadKeywords = { "spread", "inaccura", "bloom", "deviation", "scatter" }
+local function matchesSpread(name)
+    local n = string.lower(name)
+    for _, kw in ipairs(spreadKeywords) do
+        if string.find(n, kw) then return true end
+    end
+    return false
+end
+
+local spreadTimer = 0
+local function zeroSpread(tool)
+    for _, v in ipairs(tool:GetDescendants()) do
+        if (v:IsA("NumberValue") or v:IsA("IntValue")) and matchesSpread(v.Name) and v.Value ~= 0 then
+            v.Value = 0
+        end
+    end
+    for name, val in pairs(tool:GetAttributes()) do
+        if type(val) == "number" and val ~= 0 and matchesSpread(name) then
+            tool:SetAttribute(name, 0)
+        end
+    end
+end
+
+-- car + spread values (Stepped)
+bind(RunService.Stepped, function(_, dt)
+    local char = LocalPlayer.Character
+    if not char then return end
+
+    if CONFIG.CarSpeed then carStep(char, dt) end
+
+    if CONFIG.NoSpread then
+        spreadTimer = spreadTimer + dt
+        if spreadTimer >= 0.25 then
+            spreadTimer = 0
+            local tool = char:FindFirstChildOfClass("Tool")
+            if tool then zeroSpread(tool) end
+        end
+    end
+end)
+
+-- full auto: flip IsAutomatic on the tool's Settings module table (GunClient reads it every frame in Update)
+-- IsBinary off too, otherwise semi guns fire an extra shot on trigger release
+local autoOrig = {} -- settings table -> { auto, binary }
+
+local function convertTool(tool)
+    local s = tool:FindFirstChild("Settings")
+    if not s then
+        task.spawn(function()
+            s = tool:WaitForChild("Settings", 5)
+            if s and s.Parent then convertTool(tool) end
+        end)
+        return
+    end
+    if not s:IsA("ModuleScript") then return end
+    local ok, m = pcall(require, s)
+    if not ok or type(m) ~= "table" or table.isfrozen(m) then return end
+    if m.IsAutomatic == nil and autoOrig[m] == nil then return end -- not a gun settings table
+
+    if CONFIG.FullAuto then
+        if not autoOrig[m] then
+            autoOrig[m] = { auto = m.IsAutomatic, binary = m.IsBinary }
+        end
+        m.IsAutomatic = true
+        m.IsBinary = false
+    elseif autoOrig[m] then
+        m.IsAutomatic = autoOrig[m].auto
+        m.IsBinary = autoOrig[m].binary
+        autoOrig[m] = nil
+    end
+end
+
+local function sweepTools()
+    for _, container in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
+        if container then
+            for _, t in ipairs(container:GetChildren()) do
+                if t:IsA("Tool") then convertTool(t) end
+            end
+        end
+    end
+end
+
+local function watchContainer(c)
+    if not c then return end
+    bind(c.ChildAdded, function(t)
+        if t:IsA("Tool") then task.defer(convertTool, t) end
+    end)
+end
+
+watchContainer(LocalPlayer:FindFirstChildOfClass("Backpack"))
+watchContainer(LocalPlayer.Character)
+bind(LocalPlayer.CharacterAdded, function(ch)
+    watchContainer(ch)
+    task.spawn(function()
+        watchContainer(LocalPlayer:WaitForChild("Backpack", 10))
+        task.wait(1)
+        sweepTools()
+    end)
+end)
+
+-- gun object patching (GunClient instance found via getgc):
+--   no recoil   -> shadow Spring_Recoil.Shove with a no-op (kills the shot kick and the delayed counter-kick)
+--   fire rate   -> rescale obj.DeltaTime (client gates each shot on it; capped by 1 shot/frame)
+--   auto reload -> obj:Reload() the moment Ammo_Client hits 0 (server still owns ammo, reserve, and reload timer)
+--   fast reload -> speed up the local reload animation track only
+local noop = function() end
+local gunObjs = {}   -- tool -> gun object
+local gunMiss = {}   -- tool -> os.clock() of last failed scan
+local hooked = setmetatable({}, { __mode = "k" }) -- tool -> { connections }
+
+local function findGunObj(tool)
+    local cached = gunObjs[tool]
+    if cached and rawget(cached, "Instance") == tool then return cached end
+    local miss = gunMiss[tool]
+    if miss and os.clock() - miss < 3 then return nil end
+    if not (getgc and tool:FindFirstChild("Settings")) then return nil end
+    for _, v in ipairs(getgc(true)) do
+        if type(v) == "table" and rawget(v, "Spring_Recoil") and rawget(v, "Instance") == tool then
+            gunObjs[tool] = v
+            gunMiss[tool] = nil
+            return v
+        end
+    end
+    gunMiss[tool] = os.clock()
+    return nil
+end
+
+local function hookGun(tool, obj)
+    if hooked[tool] then return end
+    local list = {}
+    hooked[tool] = list
+
+    table.insert(list, tool:GetAttributeChangedSignal("Ammo_Client"):Connect(function()
+        if not CONFIG.AutoReload then return end
+        if (tool:GetAttribute("Ammo_Client") or 1) > 0 then return end
+        if tool:GetAttribute("IsReloading") then return end
+        task.defer(function()
+            pcall(obj.Reload, obj) -- Reload() has its own guards: jam, reserve, equip time
+        end)
+    end))
+
+    table.insert(list, tool:GetAttributeChangedSignal("IsReloading"):Connect(function()
+        if not (CONFIG.FastReload and tool:GetAttribute("IsReloading")) then return end
+        task.delay(0.05, function()
+            local a = obj._Animations and obj._Animations.Reload
+            if a and a.Track then
+                pcall(function() a.Track:AdjustSpeed(CONFIG.ReloadAnimSpeed) end)
+            end
+        end)
+    end))
+end
+
+local function patchGun(obj)
+    local sp = obj.Spring_Recoil
+    if type(sp) == "table" then
+        if CONFIG.NoRecoil then
+            if rawget(sp, "Shove") == nil then sp.Shove = noop end
+        elseif rawget(sp, "Shove") == noop then
+            sp.Shove = nil
+        end
+    end
+    local S = obj.Settings
+    local fr = type(S) == "table" and S.FireRate
+    if type(fr) == "number" and fr > 0 then
+        obj.DeltaTime = 60 / (fr * (CONFIG.FireRatePct / 100))
+    end
+end
+
+local function restoreGun(obj)
+    local sp = obj.Spring_Recoil
+    if type(sp) == "table" and rawget(sp, "Shove") == noop then sp.Shove = nil end
+    local S = obj.Settings
+    local fr = type(S) == "table" and S.FireRate
+    if type(fr) == "number" and fr > 0 then obj.DeltaTime = 60 / fr end
+end
+
+local gunTask = task.spawn(function()
+    while true do
+        task.wait(0.2)
+        local char = LocalPlayer.Character
+        local tool = char and char:FindFirstChildOfClass("Tool")
+        if tool then
+            local obj = findGunObj(tool)
+            if obj then
+                pcall(hookGun, tool, obj)
+                pcall(patchGun, obj)
+            end
+        end
+    end
+end)
+
+-- infinite stamina: keyword scan on character + player values/attributes
+local staminaKeywords = { "stamina", "energy", "sprint", "endurance", "run", "dash", "fatigue" }
+local function matchesStamina(name)
+    local n = string.lower(name)
+    for _, kw in ipairs(staminaKeywords) do
+        if string.find(n, kw) then return true end
+    end
+    return false
+end
+
+local function refillValues(root)
+    for _, v in ipairs(root:GetDescendants()) do
+        if (v:IsA("NumberValue") or v:IsA("IntValue")) and matchesStamina(v.Name) then
+            if v.Value < 90 then v.Value = 100 end
+        end
+    end
+end
+
+local staminaTask = task.spawn(function()
+    while true do
+        task.wait(0.5)
+        if CONFIG.InfStamina then
+            local char = LocalPlayer.Character
+            if char then
+                refillValues(char)
+                for name, val in pairs(char:GetAttributes()) do
+                    if type(val) == "number" and matchesStamina(name) then
+                        char:SetAttribute(name, math.max(val, 95))
+                    end
+                end
+            end
+            refillValues(LocalPlayer)
+        end
+    end
+end)
+
+-- no spread, layer 1: exact crosshair ray
+local spreadRayParams = RaycastParams.new()
+pcall(function() spreadRayParams.FilterType = Enum.RaycastFilterType.Exclude end)
+spreadRayParams.IgnoreWater = true
+
+local function crosshairDirection(origin)
+    local mp = UserInputService:GetMouseLocation()
+    local ray = Camera:ViewportPointToRay(mp.X, mp.Y)
+    local exclude = {}
+    if LocalPlayer.Character then table.insert(exclude, LocalPlayer.Character) end
+    spreadRayParams.FilterDescendantsInstances = exclude
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * 2000, spreadRayParams)
+    local point = hit and hit.Position or (ray.Origin + ray.Direction * 2000)
+    local d = point - origin
+    if d.Magnitude < 0.001 then return ray.Direction end
+    return d.Unit
+end
+
+-- silent aim + no spread hook
+local okProj, Projectile = pcall(require, game:GetService("ReplicatedStorage").Modules.GunFramework.Modules.Projectile)
+local originalNew, hook
+if okProj and Projectile then
+    originalNew = Projectile.new
+    hook = function(params)
+        if params and params.Origin and params.Direction then
+            local redirected = false
+            if CONFIG.SilentAim then
+                local target = getTarget()
+                if target and isAlive(target.player) then
+                    local head = target.player.Character and target.player.Character:FindFirstChild("Head")
+                    if head and isVisible(head, params.Origin) then
+                        params.Direction = (head.Position - params.Origin).Unit
+                        redirected = true
+                    end
+                end
+            end
+            if not redirected and CONFIG.NoSpread then
+                params.Direction = crosshairDirection(params.Origin)
+            end
+        end
+        return originalNew(params)
+    end
+    Projectile.new = hook
+else
+    warn("Projectile module not found, silent aim / no spread hook not installed")
+end
+
+-- UI
+local Window = WindUI:CreateWindow({
+    Title = "SilentDemon 👿",
+    Icon = "house",
+    Author = ".ssgold",
+    Folder = "SilentAim",
+    Size = UDim2.fromOffset(680, 460),
+    ToggleKey = Enum.KeyCode.RightShift,
+    Theme = "Dark",
+})
+
+local AimTab = Window:Tab({ Title = "Aimbot", Icon = "crosshair" })
+local GunTab = Window:Tab({ Title = "Gun Mods", Icon = "puzzle" })
+local PlayerTab = Window:Tab({ Title = "Player", Icon = "circle-user-round" })
+local VehicleTab = Window:Tab({ Title = "Vehicle", Icon = "car" })
+local AutoTab = Window:Tab({ Title = "Auto", Icon = "bot" })
+
+AimTab:Toggle({
+    Title = "Silent Aim",
+    Desc = "Redirect shots to the closest visible head inside the FOV",
+    Value = CONFIG.SilentAim,
+    Callback = function(state) CONFIG.SilentAim = state end,
+})
+
+AimTab:Slider({
+    Title = "FOV",
+    Desc = "Radius in pixels",
+    Step = 1,
+    Value = { Min = 20, Max = 600, Default = CONFIG.FOV_PIXELS },
+    Callback = function(value)
+        CONFIG.FOV_PIXELS = value
+        fovCircle.Size = UDim2.fromOffset(value * 2, value * 2)
+    end,
+})
+
+AimTab:Toggle({
+    Title = "Wall Check",
+    Desc = "Only target players with line of sight. There is no wallbang so just leave this on.",
+    Value = CONFIG.WallCheck,
+    Callback = function(state)
+        CONFIG.WallCheck = state
+        visCache = {}
+    end,
+})
+
+AimTab:Toggle({
+    Title = "Friend Check",
+    Desc = "Skip Roblox friends",
+    Value = CONFIG.FriendCheck,
+    Callback = function(state) CONFIG.FriendCheck = state end,
+})
+
+AimTab:Toggle({
+    Title = "Show Names",
+    Value = CONFIG.ShowNames,
+    Callback = function(state) CONFIG.ShowNames = state end,
+})
+
+AimTab:Toggle({
+    Title = "Tracers",
+    Value = CONFIG.ShowTracers,
+    Callback = function(state) CONFIG.ShowTracers = state end,
+})
+
+GunTab:Toggle({
+    Title = "Full Auto",
+    Desc = "Hold to spray with semi-auto guns",
+    Value = CONFIG.FullAuto,
+    Callback = function(state)
+        CONFIG.FullAuto = state
+        sweepTools()
+    end,
+})
+
+GunTab:Slider({
+    Title = "Fire Rate",
+    Desc = "Percent of the gun's stock rate. 100 = stock. Capped at about your FPS",
+    Step = 10,
+    Value = { Min = 100, Max = 500, Default = CONFIG.FireRatePct },
+    Callback = function(value) CONFIG.FireRatePct = value end,
+})
+
+GunTab:Toggle({
+    Title = "No Recoil",
+    Desc = "Blocks the camera recoil kick",
+    Value = CONFIG.NoRecoil,
+    Callback = function(state) CONFIG.NoRecoil = state end,
+})
+
+GunTab:Toggle({
+    Title = "No Spread",
+    Desc = "Shots go exactly where the crosshair points",
+    Value = CONFIG.NoSpread,
+    Callback = function(state) CONFIG.NoSpread = state end,
+})
+
+GunTab:Toggle({
+    Title = "Auto Reload",
+    Desc = "Reloads the instant the mag is empty. Reserve ammo and the reload timer are server-side",
+    Value = CONFIG.AutoReload,
+    Callback = function(state) CONFIG.AutoReload = state end,
+})
+
+GunTab:Toggle({
+    Title = "Fast Reload Animation",
+    Desc = "Speeds up the local reload animation only. Does not shorten the server's reload time",
+    Value = CONFIG.FastReload,
+    Callback = function(state) CONFIG.FastReload = state end,
+})
+
+GunTab:Slider({
+    Title = "Reload Animation Speed",
+    Desc = "Multiplier for the reload animation",
+    Step = 1,
+    Value = { Min = 2, Max = 20, Default = CONFIG.ReloadAnimSpeed },
+    Callback = function(value) CONFIG.ReloadAnimSpeed = value end,
+})
+
+PlayerTab:Toggle({
+    Title = "Infinite Stamina",
+    Desc = "Refills stamina/energy/sprint-named values and attributes every 0.5s",
+    Value = CONFIG.InfStamina,
+    Callback = function(state) CONFIG.InfStamina = state end,
+})
+
+VehicleTab:Toggle({
+    Title = "Car Speed Boost",
+    Desc = "Hold W: ramped forward boost. Hold S: hard brake",
+    Value = CONFIG.CarSpeed,
+    Callback = function(state)
+        CONFIG.CarSpeed = state
+        carRamp = 0
+    end,
+})
+
+VehicleTab:Slider({
+    Title = "Max Speed",
+    Desc = "Forward speed cap in studs/s",
+    Step = 5,
+    Value = { Min = 50, Max = 1500, Default = CONFIG.CarMaxSpeed },
+    Callback = function(value) CONFIG.CarMaxSpeed = value end,
+})
+
+VehicleTab:Slider({
+    Title = "Acceleration",
+    Desc = "Studs/s^2 at full ramp. Lower looks more natural",
+    Step = 5,
+    Value = { Min = 20, Max = 800, Default = CONFIG.CarAccel },
+    Callback = function(value) CONFIG.CarAccel = value end,
+})
+
+VehicleTab:Slider({
+    Title = "Brake Strength",
+    Desc = "How fast S kills speed",
+    Step = 1,
+    Value = { Min = 1, Max = 10, Default = CONFIG.CarBrake },
+    Callback = function(value) CONFIG.CarBrake = value end,
+})
+
+AimTab:Select()
+
+env.SilentAimCleanup = function()
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    pcall(function() task.cancel(staminaTask) end)
+    pcall(function() task.cancel(gunTask) end)
+    for _, obj in pairs(gunObjs) do pcall(restoreGun, obj) end
+    for tool, list in pairs(hooked) do
+        for _, c in ipairs(list) do pcall(function() c:Disconnect() end) end
+        hooked[tool] = nil
+    end
+    for m, o in pairs(autoOrig) do
+        pcall(function()
+            m.IsAutomatic = o.auto
+            m.IsBinary = o.binary
+        end)
+        autoOrig[m] = nil
+    end
+    clearESP()
+    clearTracers()
+    pcall(function() fovGui:Destroy() end)
+    if hook and Projectile and Projectile.new == hook then Projectile.new = originalNew end
+    pcall(function() Window:Destroy() end)
+    env.SilentAimCleanup = nil
+end
