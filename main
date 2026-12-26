@@ -28,14 +28,24 @@ local CONFIG = {
     FullAuto = false,
     FireRatePct = 100, -- 100 = gun's stock fire rate
     AutoReload = false,
+    TopOff = false,
     FastReload = false,
     ReloadAnimSpeed = 8,
     InfStamina = false,
+    AllowJump = false,
+    InfJump = false,
+    JumpPower = 45,
+    TPWalk = false,
+    TPWalkAmount = 50, -- hundredths of a stud per frame at 60fps, 100 = 1 stud/frame
     CarSpeed = false,
     CarMaxSpeed = 400, -- studs/s cap for forward boost
     CarAccel = 250,    -- studs/s^2 at full ramp
     CarBrake = 4,      -- decay rate on S, higher = harder stop
 }
+
+local TOPOFF_BELOW = 0.6   -- top off when mag is under this fraction of full
+local TOPOFF_IDLE = 1.5    -- seconds since last shot before topping off
+local TOPOFF_COOLDOWN = 4  -- min seconds between top-off attempts per gun
 
 local ManualFriends = {
     -- ["TheirUserName"] = true,
@@ -454,11 +464,28 @@ local function zeroSpread(tool)
     end
 end
 
--- car + spread values (Stepped)
+-- jump: the game pins JumpPower to 0 and resets it within seconds, so re-apply every physics step
+local jumpOrig = nil
+local function jumpStep(char)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    if CONFIG.AllowJump or CONFIG.InfJump then
+        if jumpOrig == nil then jumpOrig = hum.JumpPower end
+        hum.UseJumpPower = true
+        hum.JumpPower = CONFIG.JumpPower
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true) end)
+    elseif jumpOrig ~= nil then
+        hum.JumpPower = jumpOrig
+        jumpOrig = nil
+    end
+end
+
+-- car + spread + jump (Stepped)
 bind(RunService.Stepped, function(_, dt)
     local char = LocalPlayer.Character
     if not char then return end
 
+    jumpStep(char)
     if CONFIG.CarSpeed then carStep(char, dt) end
 
     if CONFIG.NoSpread then
@@ -469,6 +496,37 @@ bind(RunService.Stepped, function(_, dt)
             if tool then zeroSpread(tool) end
         end
     end
+end)
+
+bind(LocalPlayer.CharacterAdded, function() jumpOrig = nil end)
+
+-- infinite jump: set upward velocity to JumpPower on every jump press, grounded or not
+local function airJump()
+    if not CONFIG.InfJump then return end
+    if UserInputService:GetFocusedTextBox() then return end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hum and root) or hum.Health <= 0 or hum.SeatPart then return end
+    local v = root.AssemblyLinearVelocity
+    root.AssemblyLinearVelocity = Vector3.new(v.X, CONFIG.JumpPower, v.Z)
+    hum:ChangeState(Enum.HumanoidStateType.Jumping)
+end
+bind(UserInputService.JumpRequest, airJump)
+bind(UserInputService.InputBegan, function(i)
+    if i.KeyCode == Enum.KeyCode.Space then airJump() end
+end)
+
+-- tp walk: shift the root along MoveDirection each frame, scaled by dt so it's fps independent
+bind(RunService.Heartbeat, function(dt)
+    if not CONFIG.TPWalk then return end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hum and root) or hum.Health <= 0 or hum.SeatPart then return end
+    local dir = hum.MoveDirection
+    if dir.Magnitude < 0.01 then return end
+    root.CFrame = root.CFrame + dir * (CONFIG.TPWalkAmount / 100) * math.min(dt, 0.1) * 60
 end)
 
 -- full auto: flip IsAutomatic on the tool's Settings module table (GunClient reads it every frame in Update)
@@ -533,12 +591,15 @@ end)
 -- gun object patching (GunClient instance found via getgc):
 --   no recoil   -> shadow Spring_Recoil.Shove with a no-op (kills the shot kick and the delayed counter-kick)
 --   fire rate   -> rescale obj.DeltaTime (client gates each shot on it; capped by 1 shot/frame)
---   auto reload -> obj:Reload() the moment Ammo_Client hits 0 (server still owns ammo, reserve, and reload timer)
+--   auto reload -> obj:Reload() the moment Ammo_Client hits 0 (server owns ammo, reserve, and the 2s reload timer;
+--                  it also rejects shots fired mid-reload, so there is no client-side way to skip the wait)
+--   top off     -> reload while idle so a fight starts with a full mag
 --   fast reload -> speed up the local reload animation track only
 local noop = function() end
 local gunObjs = {}   -- tool -> gun object
 local gunMiss = {}   -- tool -> os.clock() of last failed scan
 local hooked = setmetatable({}, { __mode = "k" }) -- tool -> { connections }
+local topOffAt = setmetatable({}, { __mode = "k" }) -- tool -> os.clock() of last top-off attempt
 
 local function findGunObj(tool)
     local cached = gunObjs[tool]
@@ -582,6 +643,23 @@ local function hookGun(tool, obj)
     end))
 end
 
+local function topOff(tool, obj)
+    if not CONFIG.TopOff then return end
+    if tool:GetAttribute("IsReloading") or tool:GetAttribute("IsJammed") then return end
+    local S = obj.Settings
+    local mag = type(S) == "table" and S.Ammo
+    local cur = tool:GetAttribute("Ammo_Client")
+    if type(mag) ~= "number" or type(cur) ~= "number" then return end
+    if cur >= mag * TOPOFF_BELOW then return end
+    if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then return end
+    local last = obj.LastFired
+    local now = os.clock()
+    if type(last) == "number" and now - last < TOPOFF_IDLE then return end
+    if topOffAt[tool] and now - topOffAt[tool] < TOPOFF_COOLDOWN then return end
+    topOffAt[tool] = now
+    pcall(obj.Reload, obj)
+end
+
 local function patchGun(obj)
     local sp = obj.Spring_Recoil
     if type(sp) == "table" then
@@ -616,6 +694,7 @@ local gunTask = task.spawn(function()
             if obj then
                 pcall(hookGun, tool, obj)
                 pcall(patchGun, obj)
+                pcall(topOff, tool, obj)
             end
         end
     end
@@ -802,9 +881,16 @@ GunTab:Toggle({
 
 GunTab:Toggle({
     Title = "Auto Reload",
-    Desc = "Reloads the instant the mag is empty. Reserve ammo and the reload timer are server-side",
+    Desc = "Reloads the instant the mag is empty. The server's 2s reload timer can't be skipped",
     Value = CONFIG.AutoReload,
     Callback = function(state) CONFIG.AutoReload = state end,
+})
+
+GunTab:Toggle({
+    Title = "Top Off When Idle",
+    Desc = "Reloads when the mag is under 60% and you haven't fired for 1.5s, so fights start full",
+    Value = CONFIG.TopOff,
+    Callback = function(state) CONFIG.TopOff = state end,
 })
 
 GunTab:Toggle({
@@ -827,6 +913,35 @@ PlayerTab:Toggle({
     Desc = "Refills stamina/energy/sprint-named values and attributes every 0.5s",
     Value = CONFIG.InfStamina,
     Callback = function(state) CONFIG.InfStamina = state end,
+})
+
+PlayerTab:Toggle({
+    Title = "Allow Jump",
+    Desc = "Forces JumpPower to 45 every frame (the game pins it to 0)",
+    Value = CONFIG.AllowJump,
+    Callback = function(state) CONFIG.AllowJump = state end,
+})
+
+PlayerTab:Toggle({
+    Title = "Infinite Jump",
+    Desc = "Jump again in mid-air. Jump power 45",
+    Value = CONFIG.InfJump,
+    Callback = function(state) CONFIG.InfJump = state end,
+})
+
+PlayerTab:Toggle({
+    Title = "TP Walk",
+    Desc = "Teleports you forward along your move direction every frame",
+    Value = CONFIG.TPWalk,
+    Callback = function(state) CONFIG.TPWalk = state end,
+})
+
+PlayerTab:Slider({
+    Title = "TP Walk Speed",
+    Desc = "100 = 1 stud per frame at 60fps. Lower looks more natural",
+    Step = 1,
+    Value = { Min = 1, Max = 100, Default = CONFIG.TPWalkAmount },
+    Callback = function(value) CONFIG.TPWalkAmount = value end,
 })
 
 VehicleTab:Toggle({
@@ -881,6 +996,8 @@ env.SilentAimCleanup = function()
         end)
         autoOrig[m] = nil
     end
+    local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if hum and jumpOrig ~= nil then pcall(function() hum.JumpPower = jumpOrig end) end
     clearESP()
     clearTracers()
     pcall(function() fovGui:Destroy() end)
