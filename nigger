@@ -49,7 +49,11 @@ local CONFIG = {
     CarAccel = 250,    -- studs/s^2 at full ramp
     CarBrake = 4,      -- decay rate on S, higher = harder stop
     AutoFarmPuddle = false,
+    AntiCheatBypass = false,
 }
+
+local BYPASS_STEP_STUDS = 12   -- max distance moved per physics step while bypass is on
+local BYPASS_STEP_WAIT = 0.03  -- delay between steps, keeps displacement/tick under typical anti-exploit thresholds
 
 local TOPOFF_BELOW = 0.6   -- top off when mag is under this fraction of full
 local TOPOFF_IDLE = 1.5    -- seconds since last shot before topping off
@@ -75,7 +79,41 @@ local function notify(msg)
     end)
 end
 
--- FOV visuals
+-- Anti-Cheat Bypass: most anti-exploit kicks for teleport/noclip/fly watch for either a single
+-- huge CFrame jump in one tick, or a velocity spike (distance/tick exceeding WalkSpeed/JumpPower
+-- derived limits). Off, this does a normal instant root.CFrame = target, same as a plain teleport.
+-- On, it walks the character to the target over several PivotTo steps capped at BYPASS_STEP_STUDS
+-- each, zeroing velocity every step, so no single tick looks like a teleport or a fly spike. Still
+-- visible as fast movement if someone is watching, just not a hard snap an anti-cheat distance
+-- check would flag. It does not add noclip (CanCollide is untouched), only smooths the movement.
+local function safeTeleport(char, targetCFrame)
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    if not CONFIG.AntiCheatBypass then
+        root.CFrame = targetCFrame
+        root.AssemblyLinearVelocity = Vector3.zero
+        return
+    end
+
+    local startCFrame = root.CFrame
+    local distance = (targetCFrame.Position - startCFrame.Position).Magnitude
+    local steps = math.max(1, math.ceil(distance / BYPASS_STEP_STUDS))
+
+    for i = 1, steps do
+        if not (char.Parent and root.Parent) then return end
+        local alpha = i / steps
+        local stepCFrame = startCFrame:Lerp(targetCFrame, alpha)
+        char:PivotTo(stepCFrame)
+        root.AssemblyLinearVelocity = Vector3.zero
+        task.wait(BYPASS_STEP_WAIT)
+    end
+end
+
+-- FOV visuals: a cyan ring with 16 rotating tick marks (spins continuously), a thin inner ring,
+-- and a lock-on dot that flashes red and pulses the ring outward the instant a target is acquired.
+local TweenService = game:GetService("TweenService")
+
 local old = LocalPlayer.PlayerGui:FindFirstChild("SilentAimFOV")
 if old then old:Destroy() end
 
@@ -91,34 +129,99 @@ tracerHolder.Size = UDim2.fromScale(1, 1)
 tracerHolder.ZIndex = 1
 tracerHolder.Parent = fovGui
 
+local FOV_COLOR = Color3.fromRGB(70, 220, 255)
+local FOV_LOCK_COLOR = Color3.fromRGB(255, 60, 60)
+
 local fovCircle = Instance.new("Frame")
 fovCircle.BackgroundTransparency = 1
 fovCircle.BorderSizePixel = 0
 fovCircle.Size = UDim2.fromOffset(CONFIG.FOV_PIXELS * 2, CONFIG.FOV_PIXELS * 2)
 fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
 fovCircle.ZIndex = 2
+fovCircle.Visible = CONFIG.ShowFOV
 fovCircle.Parent = fovGui
 Instance.new("UICorner", fovCircle).CornerRadius = UDim.new(1, 0)
 
 local stroke = Instance.new("UIStroke")
-stroke.Color = Color3.fromRGB(255, 255, 255)
-stroke.Thickness = 1.2
-stroke.Transparency = 0.3
+stroke.Color = FOV_COLOR
+stroke.Thickness = 1.5
+stroke.Transparency = 0.35
 stroke.Parent = fovCircle
+
+-- thin inner ring, static, gives the HUD a layered look
+local innerRing = Instance.new("Frame")
+innerRing.BackgroundTransparency = 1
+innerRing.AnchorPoint = Vector2.new(0.5, 0.5)
+innerRing.Position = UDim2.fromScale(0.5, 0.5)
+innerRing.Size = UDim2.fromScale(0.86, 0.86)
+innerRing.ZIndex = 2
+innerRing.Parent = fovCircle
+Instance.new("UICorner", innerRing).CornerRadius = UDim.new(1, 0)
+local innerStroke = Instance.new("UIStroke")
+innerStroke.Color = FOV_COLOR
+innerStroke.Thickness = 1
+innerStroke.Transparency = 0.7
+innerStroke.Parent = innerRing
+
+-- 16 tick marks around the ring edge; parented to fovCircle so rotating fovCircle spins them too
+local tickFrames = {}
+for i = 1, 16 do
+    local angle = math.rad((i - 1) / 16 * 360)
+    local radius = CONFIG.FOV_PIXELS
+    local tick = Instance.new("Frame")
+    tick.Size = UDim2.fromOffset(2, 8)
+    tick.AnchorPoint = Vector2.new(0.5, 0.5)
+    tick.Position = UDim2.new(0.5, math.cos(angle) * radius, 0.5, math.sin(angle) * radius)
+    tick.Rotation = math.deg(angle) + 90
+    tick.BackgroundColor3 = FOV_COLOR
+    tick.BackgroundTransparency = (i % 2 == 0) and 0.75 or 0.3
+    tick.BorderSizePixel = 0
+    tick.ZIndex = 2
+    tick.Parent = fovCircle
+    table.insert(tickFrames, tick)
+end
+
+local function layoutFovTicks()
+    local radius = CONFIG.FOV_PIXELS
+    for i, tick in ipairs(tickFrames) do
+        local angle = math.rad((i - 1) / 16 * 360)
+        tick.Position = UDim2.new(0.5, math.cos(angle) * radius, 0.5, math.sin(angle) * radius)
+        tick.Rotation = math.deg(angle) + 90
+    end
+end
 
 local dot = Instance.new("Frame")
 dot.Size = UDim2.fromOffset(8, 8)
 dot.AnchorPoint = Vector2.new(0.5, 0.5)
-dot.BackgroundColor3 = Color3.fromRGB(255, 50, 50)
+dot.BackgroundColor3 = FOV_LOCK_COLOR
 dot.BorderSizePixel = 0
 dot.Visible = false
 dot.ZIndex = 3
 dot.Parent = fovGui
 Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+local dotStroke = Instance.new("UIStroke")
+dotStroke.Color = Color3.new(1, 1, 1)
+dotStroke.Thickness = 1
+dotStroke.Transparency = 0.5
+dotStroke.Parent = dot
+
+-- one-shot outward pulse on the ring the instant lock-on starts
+local wasLocked = false
+local function pulseFov()
+    local t = TweenService:Create(fovCircle, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(CONFIG.FOV_PIXELS * 2 + 24, CONFIG.FOV_PIXELS * 2 + 24),
+    })
+    t:Play()
+    t.Completed:Wait()
+    TweenService:Create(fovCircle, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+        Size = UDim2.fromOffset(CONFIG.FOV_PIXELS * 2, CONFIG.FOV_PIXELS * 2),
+    }):Play()
+end
 
 -- state
 local esp = {}
 local tracers = {}
+local skeletons = {}
 local visCache = {}
 local killTarget = nil -- { head = BasePart } while Kill Player is shooting someone
 local killRun = 0      -- bumped to cancel a running Kill Player
@@ -286,26 +389,75 @@ local function getTarget()
     end
 end
 
--- name ESP
-local function makeBillboard(head, text)
+-- ESP target list: unlike collectCandidates() (FOV-gated, used for Silent Aim/Kill Player
+-- targeting), this returns every alive non-self player currently on screen, with no distance or
+-- FOV limit, which is what a Visuals/ESP tab should show regardless of where the aim FOV sits.
+local function collectESPTargets()
+    local list = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local alive, head = isAlive(player)
+            if alive then
+                local screenPos, onScreen = Camera:WorldToViewportPoint(head.Position)
+                if onScreen then
+                    table.insert(list, { player = player, head = head, screen = Vector2.new(screenPos.X, screenPos.Y) })
+                end
+            end
+        end
+    end
+    return list
+end
+
+-- name + health bar + distance ESP (billboard, attached to the player's Head)
+local function makeBillboard(head)
     local bb = Instance.new("BillboardGui")
     bb.Name = "SilentAimNameESP"
-    bb.Size = UDim2.fromOffset(220, 26)
-    bb.StudsOffset = Vector3.new(0, 2.3, 0)
+    bb.Size = UDim2.fromOffset(160, 44)
+    bb.StudsOffset = Vector3.new(0, 2.6, 0)
     bb.AlwaysOnTop = true
-    bb.MaxDistance = 1000
+    bb.MaxDistance = 1500
     bb.Parent = head
 
     local label = Instance.new("TextLabel")
     label.Name = "Name"
-    label.Size = UDim2.fromScale(1, 1)
+    label.Size = UDim2.new(1, 0, 0, 16)
+    label.Position = UDim2.new(0, 0, 0, 0)
     label.BackgroundTransparency = 1
     label.Font = Enum.Font.GothamBold
     label.TextSize = 14
     label.TextStrokeTransparency = 0.4
-    label.Text = text
     label.Parent = bb
-    return bb
+
+    local distLabel = Instance.new("TextLabel")
+    distLabel.Name = "Dist"
+    distLabel.Size = UDim2.new(1, 0, 0, 14)
+    distLabel.Position = UDim2.new(0, 0, 0, 16)
+    distLabel.BackgroundTransparency = 1
+    distLabel.Font = Enum.Font.Gotham
+    distLabel.TextSize = 12
+    distLabel.TextColor3 = Color3.fromRGB(210, 210, 210)
+    distLabel.TextStrokeTransparency = 0.5
+    distLabel.Visible = false
+    distLabel.Parent = bb
+
+    local hpBg = Instance.new("Frame")
+    hpBg.Name = "HpBg"
+    hpBg.Size = UDim2.new(0, 4, 0, 30)
+    hpBg.Position = UDim2.new(0, -10, 0, 0)
+    hpBg.BackgroundColor3 = Color3.new(0, 0, 0)
+    hpBg.BackgroundTransparency = 0.3
+    hpBg.BorderSizePixel = 0
+    hpBg.Visible = false
+    hpBg.Parent = bb
+    local hpFill = Instance.new("Frame")
+    hpFill.Name = "HpFill"
+    hpFill.AnchorPoint = Vector2.new(0, 1)
+    hpFill.Position = UDim2.new(0, 0, 1, 0)
+    hpFill.Size = UDim2.new(1, 0, 1, 0)
+    hpFill.BorderSizePixel = 0
+    hpFill.Parent = hpBg
+
+    return bb, label, distLabel, hpBg, hpFill
 end
 
 local function updateESP(list, visMap)
@@ -316,11 +468,13 @@ local function updateESP(list, visMap)
             seen[c.player] = true
             local entry = esp[c.player]
             if not entry or not entry.bb.Parent then
-                local bb = makeBillboard(c.head, c.player.DisplayName)
-                esp[c.player] = { bb = bb, label = bb:FindFirstChild("Name") }
-                entry = esp[c.player]
+                local bb, label, distLabel, hpBg, hpFill = makeBillboard(c.head)
+                entry = { bb = bb, label = label, distLabel = distLabel, hpBg = hpBg, hpFill = hpFill }
+                esp[c.player] = entry
             end
-            if entry.label then
+
+            if CONFIG.ShowNames then
+                entry.label.Visible = true
                 local friend = isFriend(c.player)
                 entry.label.Text = c.player.DisplayName .. (friend and "  [F]" or "")
                 if friend then
@@ -330,6 +484,32 @@ local function updateESP(list, visMap)
                 else
                     entry.label.TextColor3 = Color3.fromRGB(255, 85, 85)
                 end
+            else
+                entry.label.Visible = false
+            end
+
+            if CONFIG.ShowDistance then
+                local char = LocalPlayer.Character
+                local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+                if myRoot then
+                    local dist = (c.head.Position - myRoot.Position).Magnitude
+                    entry.distLabel.Text = string.format("[%dm]", math.floor(dist))
+                    entry.distLabel.Visible = true
+                end
+            else
+                entry.distLabel.Visible = false
+            end
+
+            if CONFIG.ShowHealthBar then
+                local hum = c.player.Character and c.player.Character:FindFirstChildOfClass("Humanoid")
+                if hum then
+                    local pct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+                    entry.hpBg.Visible = true
+                    entry.hpFill.Size = UDim2.new(1, 0, pct, 0)
+                    entry.hpFill.BackgroundColor3 = Color3.fromHSV(pct * 0.33, 1, 1)
+                end
+            else
+                entry.hpBg.Visible = false
             end
         end
     end
@@ -348,7 +528,8 @@ local function clearESP()
     end
 end
 
--- tracers
+-- tracers: fixed black, varying only in transparency between clear line-of-sight and occluded
+local TRACER_COLOR = Color3.new(0, 0, 0)
 local function updateTracers(list, visMap, mousePos)
     local seen = {}
     for _, c in ipairs(list) do
@@ -361,6 +542,7 @@ local function updateTracers(list, visMap, mousePos)
                 frame.AnchorPoint = Vector2.new(0.5, 0.5)
                 frame.BorderSizePixel = 0
                 frame.ZIndex = 1
+                frame.BackgroundColor3 = TRACER_COLOR
                 frame.Parent = tracerHolder
                 tracers[c.player] = frame
             end
@@ -370,13 +552,7 @@ local function updateTracers(list, visMap, mousePos)
             frame.Size = UDim2.fromOffset(length, 1.5)
             frame.Rotation = math.deg(math.atan2(delta.Y, delta.X))
             local valid = vis and not (CONFIG.FriendCheck and isFriend(c.player))
-            if valid then
-                frame.BackgroundColor3 = Color3.fromRGB(255, 60, 60)
-                frame.BackgroundTransparency = 0.3
-            else
-                frame.BackgroundColor3 = Color3.fromRGB(255, 185, 80)
-                frame.BackgroundTransparency = 0.6
-            end
+            frame.BackgroundTransparency = valid and 0.15 or 0.65
         end
     end
     for player, frame in pairs(tracers) do
@@ -394,18 +570,125 @@ local function clearTracers()
     end
 end
 
-bind(RunService.RenderStepped, function()
+-- skeleton ESP: screen-space lines between major joints, R15 with an R6 fallback
+local SKELETON_BONES = {
+    { "Head", "UpperTorso" },
+    { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" },
+    { "UpperTorso", "RightUpperArm" },
+    { "LowerTorso", "LeftUpperLeg" },
+    { "LowerTorso", "RightUpperLeg" },
+}
+local SKELETON_BONES_R6 = {
+    { "Head", "Torso" },
+    { "Torso", "Left Arm" },
+    { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" },
+    { "Torso", "Right Leg" },
+}
+local SKELETON_COLOR = Color3.fromRGB(80, 230, 120)
+
+local function updateSkeleton()
+    if not CONFIG.ShowSkeleton then
+        for _, lines in pairs(skeletons) do
+            for _, l in ipairs(lines) do l.Visible = false end
+        end
+        return
+    end
+
+    local seen = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and not (CONFIG.FriendCheck and isFriend(player)) then
+            local alive = isAlive(player)
+            local char = player.Character
+            if alive and char then
+                local bones = char:FindFirstChild("UpperTorso") and SKELETON_BONES or SKELETON_BONES_R6
+                local lines = skeletons[player]
+                if not lines then
+                    lines = {}
+                    for i = 1, #bones do
+                        local f = Instance.new("Frame")
+                        f.AnchorPoint = Vector2.new(0.5, 0.5)
+                        f.BorderSizePixel = 0
+                        f.BackgroundColor3 = SKELETON_COLOR
+                        f.ZIndex = 1
+                        f.Parent = tracerHolder
+                        lines[i] = f
+                    end
+                    skeletons[player] = lines
+                end
+
+                seen[player] = true
+                for i, pair in ipairs(bones) do
+                    local a = char:FindFirstChild(pair[1])
+                    local b = char:FindFirstChild(pair[2])
+                    local line = lines[i]
+                    if a and b then
+                        local p1, on1 = Camera:WorldToViewportPoint(a.Position)
+                        local p2, on2 = Camera:WorldToViewportPoint(b.Position)
+                        if on1 and on2 then
+                            local v1, v2 = Vector2.new(p1.X, p1.Y), Vector2.new(p2.X, p2.Y)
+                            local delta = v2 - v1
+                            local length = math.max(delta.Magnitude, 1)
+                            line.Position = UDim2.fromOffset(v1.X + delta.X * 0.5, v1.Y + delta.Y * 0.5)
+                            line.Size = UDim2.fromOffset(length, 2)
+                            line.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+                            line.Visible = true
+                        else
+                            line.Visible = false
+                        end
+                    elseif line then
+                        line.Visible = false
+                    end
+                end
+            end
+        end
+    end
+    for player, lines in pairs(skeletons) do
+        if not seen[player] then
+            for _, l in ipairs(lines) do l:Destroy() end
+            skeletons[player] = nil
+        end
+    end
+end
+
+local function clearSkeleton()
+    for player, lines in pairs(skeletons) do
+        for _, l in ipairs(lines) do l:Destroy() end
+        skeletons[player] = nil
+    end
+end
+
+bind(RunService.RenderStepped, function(dt)
     Camera = workspace.CurrentCamera
-    local list, mousePos = collectCandidates()
-    fovCircle.Position = UDim2.fromOffset(mousePos.X, mousePos.Y)
+    local list, mousePos = collectCandidates() -- FOV-gated, for Silent Aim targeting + the ring
+
+    fovCircle.Visible = CONFIG.ShowFOV
+    if CONFIG.ShowFOV then
+        fovCircle.Position = UDim2.fromOffset(mousePos.X, mousePos.Y)
+        fovCircle.Rotation = (fovCircle.Rotation + dt * 18) % 360 -- slow continuous spin
+    end
+
+    -- ESP (names/tracers/health/distance/skeleton) is unrelated to the aim FOV, so it uses every
+    -- on-screen player, not just the ones inside the FOV circle
+    local espList = collectESPTargets()
+    local espVisMap = {}
+    for _, c in ipairs(espList) do
+        espVisMap[c.player] = isVisible(c.head)
+    end
+
+    if CONFIG.ShowNames or CONFIG.ShowDistance or CONFIG.ShowHealthBar then
+        updateESP(espList, espVisMap)
+    else
+        clearESP()
+    end
+    if CONFIG.ShowTracers then updateTracers(espList, espVisMap, mousePos) else clearTracers() end
+    updateSkeleton()
 
     local visMap = {}
     for _, c in ipairs(list) do
         visMap[c.player] = isVisible(c.head)
     end
-
-    if CONFIG.ShowNames then updateESP(list, visMap) else clearESP() end
-    if CONFIG.ShowTracers then updateTracers(list, visMap, mousePos) else clearTracers() end
 
     local target
     if CONFIG.SilentAim then
@@ -420,10 +703,15 @@ bind(RunService.RenderStepped, function()
     if target then
         dot.Visible = true
         dot.Position = UDim2.fromOffset(target.screen.X, target.screen.Y)
-        stroke.Color = Color3.fromRGB(255, 50, 50)
+        stroke.Color = FOV_LOCK_COLOR
+        innerStroke.Color = FOV_LOCK_COLOR
+        if not wasLocked then task.spawn(pulseFov) end
+        wasLocked = true
     else
         dot.Visible = false
-        stroke.Color = Color3.fromRGB(255, 255, 255)
+        stroke.Color = FOV_COLOR
+        innerStroke.Color = FOV_COLOR
+        wasLocked = false
     end
 end)
 
@@ -562,14 +850,28 @@ bind(RunService.Heartbeat, function(dt)
     root.CFrame = root.CFrame + dir * (CONFIG.TPWalkAmount / 100) * math.min(dt, 0.1) * 60
 end)
 
--- instant proximity prompt: skip the hold, trigger the moment the player starts holding
-bind(UserInputService.InputBegan, function() end) -- placeholder kept minimal; real hook below
-local promptConn = game:GetService("ProximityPromptService").PromptButtonHoldBegan:Connect(function(prompt, player)
-    if not CONFIG.InstantPrompt then return end
-    if player ~= LocalPlayer then return end
-    pcall(function() prompt:InputHoldEnd() end)
-end)
-table.insert(conns, promptConn)
+-- instant proximity prompt: fires the prompt the instant you start holding it, skipping HoldDuration
+-- entirely (fireproximityprompt fires PromptTriggered directly, rather than trying to end a hold
+-- that may not have started). Connected/disconnected with the toggle, same as Infinite Yield's.
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local instantPromptConn = nil
+
+local function setInstantPrompt(state)
+    if instantPromptConn then
+        instantPromptConn:Disconnect()
+        instantPromptConn = nil
+    end
+    if state then
+        if not fireproximityprompt then
+            notify("Your executor has no fireproximityprompt")
+            CONFIG.InstantPrompt = false
+            return
+        end
+        instantPromptConn = ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt)
+            fireproximityprompt(prompt)
+        end)
+    end
+end
 
 -- full auto: flip IsAutomatic on the tool's Settings module table (GunClient reads it every frame in Update)
 -- IsBinary off too, otherwise semi guns fire an extra shot on trigger release
@@ -857,6 +1159,51 @@ local function killPlayerRun(p)
 end
 
 -- buy gun: TP next to the gun NPC, give the server a moment to see you there, fire GunBuy, TP back.
+-- Known gun store prices (Workspace.Map.GunStore.Wall items, read live). Kept as a fallback table
+-- since buyGun() re-reads the wall at purchase time anyway when it can.
+local GUN_PRICES = {
+    Ruger = 800, Makarov = 1000, Glock17 = 1200, ["Tec-9"] = 3500, Mac = 3000,
+    UMP = 4800, Shotgun = 5000, ["AK-12"] = 5000, AUG = 5000, Glock19X = 5000,
+    ARPistol = 5000, Perun = 5000, Spas = 4500, G36C = 4000, Thompson = 4000,
+    ["M&P9"] = 2500, ["Military Vest"] = 3000, Draco = 5200, GlockSwitch = 5400,
+    ["AK-47"] = 6500, BinaryG17 = 7000, Vector = 7000, MP5 = 7500, ["Micro Uzi"] = 7500,
+    ["AKS-74U"] = 8500, ["TSR-15"] = 8000, Famas = 8000, HoneyBadger = 5500,
+    ["Scar-17"] = 10000, M27D = 11000,
+}
+local GUN_LIST = {
+    "Ruger", "Makarov", "Glock17", "Tec-9", "Mac", "UMP", "Shotgun", "AK-12", "AUG", "Glock19X",
+    "ARPistol", "Perun", "Spas", "G36C", "Thompson", "M&P9", "Military Vest", "Draco", "GlockSwitch",
+    "AK-47", "BinaryG17", "Vector", "MP5", "Micro Uzi", "AKS-74U", "TSR-15", "Famas", "HoneyBadger",
+    "Scar-17", "M27D",
+}
+
+-- withdraws exactly the shortfall from the bank via the ATM remote before a purchase that would
+-- otherwise fail for lack of cash on hand. Fires from anywhere, no TP needed for this part.
+local function ensureFunds(price)
+    local data = LocalPlayer:FindFirstChild("Data")
+    local money = data and data:FindFirstChild("Money")
+    local bank = data and data:FindFirstChild("Bank")
+    if not money then return true end -- can't check, let the purchase attempt itself fail/succeed
+    if money.Value >= price then return true end
+
+    local shortfall = price - money.Value
+    if not bank or bank.Value < shortfall then
+        notify(string.format("Not enough cash+bank for this gun ($%d needed, have $%d cash, $%d bank)", price, money.Value, bank and bank.Value or 0))
+        return false
+    end
+
+    local ATM = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("ATM")
+    if not ATM then
+        notify("ATM remote not found")
+        return false
+    end
+
+    ATM:FireServer("Withdraw", shortfall)
+    local t0 = os.clock()
+    repeat task.wait(0.1) until money.Value >= price or os.clock() - t0 > 3
+    return money.Value >= price
+end
+
 local function buyGun(toolName, price)
     if buying then return end
     buying = true
@@ -873,12 +1220,7 @@ local function buyGun(toolName, price)
         local root = char and char:FindFirstChild("HumanoidRootPart")
         if not root then return end
 
-        local data = LocalPlayer:FindFirstChild("Data")
-        local money = data and data:FindFirstChild("Money")
-        if money and money.Value < price * 0.75 then
-            notify("Not enough money for " .. toolName .. " ($" .. price .. ")")
-            return
-        end
+        if not ensureFunds(price) then return end
 
         local npc, best
         local map = workspace:FindFirstChild("Map")
@@ -912,21 +1254,16 @@ local function buyGun(toolName, price)
         end
 
         local before = owned()
-        local origin = root.CFrame
         local spot = CFrame.lookAt(npc.Position + npc.CFrame.LookVector * 4 + Vector3.new(0, 1, 0), npc.Position)
 
         for _, settle in ipairs({ 0.6, 1.2 }) do
-            root.CFrame = spot
-            root.AssemblyLinearVelocity = Vector3.zero
+            safeTeleport(char, spot)
             task.wait(settle)
             GunBuy:FireServer(toolName, price)
             local t0 = os.clock()
             repeat task.wait(0.05) until owned() > before or os.clock() - t0 > 1.5
             if owned() > before then break end
         end
-
-        root.CFrame = origin
-        root.AssemblyLinearVelocity = Vector3.zero
 
         if owned() > before then
             notify("Bought " .. toolName)
@@ -993,7 +1330,17 @@ local function crosshairDirection(origin)
     return d.Unit
 end
 
--- silent aim + no spread + kill player hook
+-- silent aim + no spread + kill player + wallbang hook
+--
+-- Wallbang mechanism: the game's FireBullet passes a single reused RaycastParams instance
+-- (Exclude filter, just your own character) into Projectile.new as params.RaycastParams, and the
+-- Projectile module raycasts against it every step to detect what the bullet hits. Confirmed live:
+-- an Include-filter RaycastParams whose FilterDescendantsInstances is only the target's character
+-- makes workspace:Raycast ignore all other geometry, including solid walls, and only ever report a
+-- hit on that character. Swapping params.RaycastParams to a fresh Include-filtered instance (just
+-- for this one shot; the game's own shared instance is never mutated) makes the bullet pass through
+-- walls to the target. This is a client-side raycast only — whatever the server does with the hit
+-- report afterward is outside this script's control and untested against a real hidden player.
 local okProj, Projectile = pcall(require, ReplicatedStorage.Modules.GunFramework.Modules.Projectile)
 local originalNew, hook
 if okProj and Projectile then
@@ -1001,10 +1348,13 @@ if okProj and Projectile then
     hook = function(params)
         if params and params.Origin and params.Direction then
             local redirected = false
+            local targetChar = nil
+
             local kt = killTarget
             if kt and kt.head and kt.head.Parent then
-                -- Kill Player: always straight at the selected target's head, walls don't matter here
+                -- Kill Player: always straight at the selected target's head
                 params.Direction = (kt.head.Position - params.Origin).Unit
+                targetChar = kt.head.Parent
                 redirected = true
             elseif CONFIG.SilentAim then
                 local target = getTarget()
@@ -1012,10 +1362,19 @@ if okProj and Projectile then
                     local head = target.player.Character and target.player.Character:FindFirstChild("Head")
                     if head and isVisible(head, params.Origin) then
                         params.Direction = (head.Position - params.Origin).Unit
+                        targetChar = head.Parent
                         redirected = true
                     end
                 end
             end
+
+            if redirected and CONFIG.Wallbang and targetChar then
+                local wbParams = RaycastParams.new()
+                wbParams.FilterType = Enum.RaycastFilterType.Include
+                wbParams.FilterDescendantsInstances = { targetChar }
+                params.RaycastParams = wbParams
+            end
+
             if not redirected and CONFIG.NoSpread then
                 params.Direction = crosshairDirection(params.Origin)
             end
@@ -1024,7 +1383,7 @@ if okProj and Projectile then
     end
     Projectile.new = hook
 else
-    warn("Projectile module not found, silent aim / no spread / kill player hook not installed")
+    warn("Projectile module not found, silent aim / no spread / kill player / wallbang hook not installed")
 end
 
 -- player dropdown values
@@ -1045,6 +1404,45 @@ local function getPuddleFolder()
         if not node then return nil end
     end
     return node
+end
+
+-- walks to pos using Humanoid:MoveTo + MoveToFinished (cleaner than pure polling), with stuck
+-- detection: if position hasn't moved in ~1.2s it re-issues MoveTo once rather than waiting out
+-- the full timeout against a snagged path
+local function walkTo(active, pos, timeout)
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hum and root) then return false end
+
+    local reached = false
+    local conn = hum.MoveToFinished:Connect(function() reached = true end)
+    hum:MoveTo(pos)
+
+    local t0 = os.clock()
+    local lastPos = root.Position
+    local stuckSince = t0
+    while active() and not reached and os.clock() - t0 < timeout do
+        task.wait(0.15)
+        char = LocalPlayer.Character
+        hum = char and char:FindFirstChildOfClass("Humanoid")
+        root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (hum and root) then break end
+        local cur = root.Position
+        if (cur - lastPos).Magnitude < 0.5 then
+            if os.clock() - stuckSince > 1.2 then
+                hum:MoveTo(pos)
+                stuckSince = os.clock()
+            end
+        else
+            stuckSince = os.clock()
+        end
+        lastPos = cur
+        if (cur - pos).Magnitude <= 6 then break end
+    end
+
+    conn:Disconnect()
+    return root and (root.Position - pos).Magnitude <= 7
 end
 
 local function farmPuddleLoop(runId)
@@ -1079,23 +1477,17 @@ local function farmPuddleLoop(runId)
                     return (a.Position - root.Position).Magnitude < (b.Position - root.Position).Magnitude
                 end)
                 local target = puddles[1]
-                hum:MoveTo(target.Position)
+                local close = walkTo(active, target.Position, 10)
 
-                local t0 = os.clock()
-                while active() and target.Parent and (root.Position - target.Position).Magnitude > 6 and os.clock() - t0 < 10 do
-                    task.wait(0.1)
-                    char = LocalPlayer.Character
-                    root = char and char:FindFirstChild("HumanoidRootPart")
-                    hum = char and char:FindFirstChildOfClass("Humanoid")
-                    if not (hum and root) then break end
-                end
-
-                if active() and target.Parent and root then
+                root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if active() and close and target.Parent and root then
                     local pr = target:FindFirstChildOfClass("ProximityPrompt")
-                    if pr and (root.Position - target.Position).Magnitude <= (pr.MaxActivationDistance + 2) then
+                    if pr and (root.Position - target.Position).Magnitude <= (pr.MaxActivationDistance + 1) then
                         pcall(fireproximityprompt, pr)
                         task.wait(0.6) -- let the prompt's HoldDuration + server resolve before moving to the next
                     end
+                elseif active() and not close then
+                    task.wait(0.3) -- couldn't reach this one (blocked path?), re-evaluate next loop
                 end
             end
         end
@@ -1117,6 +1509,7 @@ local Window = WindUI:CreateWindow({
 
 local AimTab = Window:Tab({ Title = "Aimbot", Icon = "crosshair" })
 local GunTab = Window:Tab({ Title = "Gun Mods", Icon = "puzzle" })
+local VisualsTab = Window:Tab({ Title = "Visuals", Icon = "eye" })
 local PlayerTab = Window:Tab({ Title = "Player", Icon = "circle-user-round" })
 local VehicleTab = Window:Tab({ Title = "Vehicle", Icon = "car" })
 local ExtraTab = Window:Tab({ Title = "Extra", Icon = "zap" })
@@ -1137,7 +1530,15 @@ AimTab:Slider({
     Callback = function(value)
         CONFIG.FOV_PIXELS = value
         fovCircle.Size = UDim2.fromOffset(value * 2, value * 2)
+        layoutFovTicks()
     end,
+})
+
+AimTab:Toggle({
+    Title = "Show FOV Circle",
+    Desc = "Toggles the FOV ring display entirely",
+    Value = CONFIG.ShowFOV,
+    Callback = function(state) CONFIG.ShowFOV = state end,
 })
 
 AimTab:Toggle({
@@ -1152,19 +1553,45 @@ AimTab:Toggle({
 
 AimTab:Toggle({
     Title = "Friend Check",
-    Desc = "Skip Roblox friends",
+    Desc = "Skip Roblox friends (applies to ESP, Silent Aim, Kill Player and Skeleton)",
     Value = CONFIG.FriendCheck,
     Callback = function(state) CONFIG.FriendCheck = state end,
 })
 
-AimTab:Toggle({
+VisualsTab:Toggle({
     Title = "Show Names",
+    Desc = "Name billboard above each player's head",
     Value = CONFIG.ShowNames,
     Callback = function(state) CONFIG.ShowNames = state end,
 })
 
-AimTab:Toggle({
+VisualsTab:Toggle({
+    Title = "Distance",
+    Desc = "Shows distance in studs under each player's name",
+    Value = CONFIG.ShowDistance,
+    Callback = function(state) CONFIG.ShowDistance = state end,
+})
+
+VisualsTab:Toggle({
+    Title = "Health Bar",
+    Desc = "Vertical health bar next to each player's name",
+    Value = CONFIG.ShowHealthBar,
+    Callback = function(state) CONFIG.ShowHealthBar = state end,
+})
+
+VisualsTab:Toggle({
+    Title = "Skeleton",
+    Desc = "Bone lines (R15 with R6 fallback)",
+    Value = CONFIG.ShowSkeleton,
+    Callback = function(state)
+        CONFIG.ShowSkeleton = state
+        if not state then clearSkeleton() end
+    end,
+})
+
+VisualsTab:Toggle({
     Title = "Tracers",
+    Desc = "Black line from your cursor to each player",
     Value = CONFIG.ShowTracers,
     Callback = function(state) CONFIG.ShowTracers = state end,
 })
@@ -1280,7 +1707,10 @@ PlayerTab:Toggle({
     Title = "Instant Proximity Prompt",
     Desc = "Fires any prompt the instant you start holding it, skipping its hold duration",
     Value = CONFIG.InstantPrompt,
-    Callback = function(state) CONFIG.InstantPrompt = state end,
+    Callback = function(state)
+        CONFIG.InstantPrompt = state
+        setInstantPrompt(state)
+    end,
 })
 
 VehicleTab:Toggle({
@@ -1347,12 +1777,36 @@ ExtraTab:Button({
     end,
 })
 
-ExtraTab:Button({
-    Title = "Buy Glock 17",
-    Desc = "TPs next to the gun store NPC, fires the buy remote, TPs you back. $1200",
-    Callback = function()
-        task.spawn(buyGun, "Glock17", 1200)
+local selectedGun = "Glock17"
+ExtraTab:Dropdown({
+    Title = "Gun To Buy",
+    Desc = "Pick from the full gun store list",
+    Values = GUN_LIST,
+    Default = selectedGun,
+    Callback = function(value)
+        if type(value) == "table" then value = value.Title or value[1] end
+        selectedGun = value
     end,
+})
+
+ExtraTab:Button({
+    Title = "Buy Selected Gun",
+    Desc = "TPs next to the gun store NPC and fires the buy remote. Withdraws from the bank first if cash on hand is short",
+    Callback = function()
+        local price = GUN_PRICES[selectedGun]
+        if not price then
+            notify("Unknown price for " .. tostring(selectedGun))
+            return
+        end
+        task.spawn(buyGun, selectedGun, price)
+    end,
+})
+
+ExtraTab:Toggle({
+    Title = "Anti-Cheat Bypass",
+    Desc = "Smooths this script's own teleports into stepped PivotTo movement instead of an instant CFrame snap, to avoid teleport/fly distance-per-tick checks. Does not add noclip",
+    Value = CONFIG.AntiCheatBypass,
+    Callback = function(state) CONFIG.AntiCheatBypass = state end,
 })
 
 AutoTab:Toggle({
@@ -1394,6 +1848,7 @@ env.SilentAimCleanup = function()
     killRun = killRun + 1
     farmRun = farmRun + 1
     killTarget = nil
+    pcall(setInstantPrompt, false)
     pcall(function() RunService:UnbindFromRenderStep("SilentAimKillAim") end)
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     pcall(function() task.cancel(staminaTask) end)
@@ -1414,6 +1869,7 @@ env.SilentAimCleanup = function()
     if hum and jumpOrig ~= nil then pcall(function() hum.JumpPower = jumpOrig end) end
     clearESP()
     clearTracers()
+    clearSkeleton()
     pcall(function() fovGui:Destroy() end)
     if hook and Projectile and Projectile.new == hook then Projectile.new = originalNew end
     pcall(function() Window:Destroy() end)
