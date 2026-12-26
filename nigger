@@ -4,6 +4,7 @@ if env.SilentAimCleanup then pcall(env.SilentAimCleanup) end
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer = Players.LocalPlayer
 local Camera = workspace.CurrentCamera
 
@@ -18,15 +19,20 @@ end
 local CONFIG = {
     SilentAim = true,
     FOV_PIXELS = 150,
+    ShowFOV = true,
     WallCheck = true,
     FriendCheck = true,
     ShowNames = true,
     ShowTracers = true,
+    ShowSkeleton = false,
+    ShowHealthBar = false,
+    ShowDistance = false,
     NameBehindWalls = true,
     NoSpread = false,
     NoRecoil = false,
     FullAuto = false,
     FireRatePct = 100, -- 100 = gun's stock fire rate
+    Wallbang = false,
     AutoReload = false,
     TopOff = false,
     FastReload = false,
@@ -37,15 +43,20 @@ local CONFIG = {
     JumpPower = 45,
     TPWalk = false,
     TPWalkAmount = 50, -- hundredths of a stud per frame at 60fps, 100 = 1 stud/frame
+    InstantPrompt = false,
     CarSpeed = false,
     CarMaxSpeed = 400, -- studs/s cap for forward boost
     CarAccel = 250,    -- studs/s^2 at full ramp
     CarBrake = 4,      -- decay rate on S, higher = harder stop
+    AutoFarmPuddle = false,
 }
 
 local TOPOFF_BELOW = 0.6   -- top off when mag is under this fraction of full
 local TOPOFF_IDLE = 1.5    -- seconds since last shot before topping off
 local TOPOFF_COOLDOWN = 4  -- min seconds between top-off attempts per gun
+local KILL_TIMEOUT = 8     -- seconds before Kill Player gives up
+local DROPDOWN_REFRESH = 1 -- seconds between player-list checks (Heartbeat)
+local PUDDLE_FOLDER_PATH = { "Map", "Jobs", "CleanNPC", "Clean" } -- Workspace.Map.Jobs.CleanNPC.Clean.1..8
 
 local ManualFriends = {
     -- ["TheirUserName"] = true,
@@ -56,6 +67,12 @@ local function bind(signal, fn)
     local c = signal:Connect(fn)
     table.insert(conns, c)
     return c
+end
+
+local function notify(msg)
+    pcall(function()
+        WindUI:Notify({ Title = "SilentDemon", Content = msg, Duration = 4 })
+    end)
 end
 
 -- FOV visuals
@@ -103,6 +120,13 @@ Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
 local esp = {}
 local tracers = {}
 local visCache = {}
+local killTarget = nil -- { head = BasePart } while Kill Player is shooting someone
+local killRun = 0      -- bumped to cancel a running Kill Player
+local killing = false
+local buying = false
+local farmRun = 0      -- bumped to cancel Auto Farm Puddle
+local farming = false
+local selectedName = nil
 
 -- friends
 local friendSet = {}
@@ -127,13 +151,13 @@ local function refreshFriends()
 end
 task.spawn(refreshFriends)
 
--- wall check
+-- wall check (used by Silent Aim / ESP; Kill Player ignores this, see Wallbang below)
 local rayParams = RaycastParams.new()
 pcall(function() rayParams.FilterType = Enum.RaycastFilterType.Exclude end)
 rayParams.IgnoreWater = true
 
 local function isVisible(head, from)
-    if not CONFIG.WallCheck then return true end
+    if not CONFIG.WallCheck or CONFIG.Wallbang then return true end
     local char = head.Parent
     if not char then return false end
 
@@ -403,6 +427,15 @@ bind(RunService.RenderStepped, function()
     end
 end)
 
+-- kill player: keep the camera locked on the target (runs right after the camera update)
+RunService:BindToRenderStep("SilentAimKillAim", Enum.RenderPriority.Camera.Value + 1, function()
+    local kt = killTarget
+    if kt and kt.head and kt.head.Parent then
+        Camera = workspace.CurrentCamera
+        Camera.CFrame = CFrame.lookAt(Camera.CFrame.Position, kt.head.Position)
+    end
+end)
+
 -- car: W = ramped forward boost, S = hard brake
 local carRamp = 0
 local function carStep(char, dt)
@@ -528,6 +561,15 @@ bind(RunService.Heartbeat, function(dt)
     if dir.Magnitude < 0.01 then return end
     root.CFrame = root.CFrame + dir * (CONFIG.TPWalkAmount / 100) * math.min(dt, 0.1) * 60
 end)
+
+-- instant proximity prompt: skip the hold, trigger the moment the player starts holding
+bind(UserInputService.InputBegan, function() end) -- placeholder kept minimal; real hook below
+local promptConn = game:GetService("ProximityPromptService").PromptButtonHoldBegan:Connect(function(prompt, player)
+    if not CONFIG.InstantPrompt then return end
+    if player ~= LocalPlayer then return end
+    pcall(function() prompt:InputHoldEnd() end)
+end)
+table.insert(conns, promptConn)
 
 -- full auto: flip IsAutomatic on the tool's Settings module table (GunClient reads it every frame in Update)
 -- IsBinary off too, otherwise semi guns fire an extra shot on trigger release
@@ -700,6 +742,203 @@ local gunTask = task.spawn(function()
     end
 end)
 
+-- =====================================================================
+-- EXTRA: kill player + buy gun
+-- =====================================================================
+
+-- mirrors the game's own reload guard: reserve attribute, or an "<AmmoType> Ammo" item in the backpack
+local function hasReserve(tool, obj)
+    if (tool:GetAttribute("Capacity") or 0) > 0 then return true end
+    local S = obj.Settings
+    local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+    return bp ~= nil and type(S) == "table" and S.AmmoType ~= nil and bp:FindFirstChild(S.AmmoType .. " Ammo") ~= nil
+end
+
+local function inSafeZone(pos)
+    local zones = workspace:FindFirstChild("Zones")
+    local safe = zones and zones:FindFirstChild("Safe")
+    if not safe then return false end
+    for _, part in ipairs(safe:GetChildren()) do
+        if part:IsA("BasePart") then
+            local lp = part.CFrame:PointToObjectSpace(pos)
+            local h = part.Size / 2
+            if math.abs(lp.X) <= h.X and math.abs(lp.Y) <= h.Y and math.abs(lp.Z) <= h.Z then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- no teleporting, no line-of-sight requirement: aim from where you stand, shoot through the
+-- gun's own pipeline (silent-aim-redirected, so walls between you and the target don't matter
+-- client-side) until the target dies. Server-side hit validation is unaffected by this script.
+local function killPlayerRun(p)
+    killing = true
+    killRun = killRun + 1
+    local runId = killRun
+
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    local obj = tool and findGunObj(tool)
+    if not obj then
+        killing = false
+        notify("Equip a gun first")
+        return
+    end
+
+    local S = obj.Settings
+    local origAuto, origBin = S.IsAutomatic, S.IsBinary
+    S.IsAutomatic = true
+    S.IsBinary = false
+
+    local reason = "Couldn't kill " .. p.Name .. " in " .. KILL_TIMEOUT .. "s"
+    local t0 = os.clock()
+
+    while os.clock() - t0 < KILL_TIMEOUT do
+        if runId ~= killRun then reason = "Cancelled" break end
+
+        local alive, head = isAlive(p)
+        if not alive then
+            reason = (p.Parent == nil) and (p.Name .. " left") or ("Killed " .. p.Name)
+            break
+        end
+
+        char = LocalPlayer.Character
+        local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+        local myHum = char and char:FindFirstChildOfClass("Humanoid")
+        if not (myRoot and myHum) or myHum.Health <= 0 or tool.Parent ~= char then
+            reason = "Stopped: you died or unequipped the gun"
+            break
+        end
+
+        local pchar = p.Character
+        local troot = pchar and pchar:FindFirstChild("HumanoidRootPart")
+        if not troot then reason = "Lost " .. p.Name break end
+
+        if pchar:FindFirstChildOfClass("ForceField") then
+            reason = p.Name .. " has spawn protection"
+            break
+        end
+        if inSafeZone(troot.Position) then
+            reason = p.Name .. " is in a safe zone"
+            break
+        end
+        if inSafeZone(myRoot.Position) then
+            reason = "You're in a safe zone, damage is blocked"
+            break
+        end
+
+        -- no range or line-of-sight gate here: the hook below always points shots at the head
+        killTarget = { head = head }
+
+        if (tool:GetAttribute("Ammo_Client") or 0) <= 0 then
+            obj._FireRequest = false
+            if not tool:GetAttribute("IsReloading") then
+                if not hasReserve(tool, obj) then
+                    reason = "Out of ammo"
+                    break
+                end
+                pcall(obj.Reload, obj)
+            end
+        else
+            obj._FireRequest = true -- GunClient's Update loop fires at the gun's own rate while this is held
+        end
+
+        task.wait()
+    end
+
+    obj._FireRequest = false
+    killTarget = nil
+    S.IsAutomatic = origAuto
+    S.IsBinary = origBin
+    killing = false
+    notify(reason)
+end
+
+-- buy gun: TP next to the gun NPC, give the server a moment to see you there, fire GunBuy, TP back.
+local function buyGun(toolName, price)
+    if buying then return end
+    buying = true
+
+    local ok, err = pcall(function()
+        local Remotes = ReplicatedStorage:FindFirstChild("Remotes")
+        local GunBuy = Remotes and Remotes:FindFirstChild("GunBuy")
+        if not GunBuy then
+            notify("GunBuy remote not found")
+            return
+        end
+
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+
+        local data = LocalPlayer:FindFirstChild("Data")
+        local money = data and data:FindFirstChild("Money")
+        if money and money.Value < price * 0.75 then
+            notify("Not enough money for " .. toolName .. " ($" .. price .. ")")
+            return
+        end
+
+        local npc, best
+        local map = workspace:FindFirstChild("Map")
+        local fp = map and map:FindFirstChild("FlipsyPrompts")
+        if fp then
+            for _, m in ipairs(fp:GetChildren()) do
+                if m.Name == "GunStore" then
+                    local ut = m:FindFirstChild("UpperTorso")
+                    if ut then
+                        local d = (ut.Position - root.Position).Magnitude
+                        if not best or d < best then npc, best = ut, d end
+                    end
+                end
+            end
+        end
+        if not npc then
+            notify("Gun store not found")
+            return
+        end
+
+        local function owned()
+            local n = 0
+            for _, c in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
+                if c then
+                    for _, t in ipairs(c:GetChildren()) do
+                        if t:IsA("Tool") and t.Name == toolName then n = n + 1 end
+                    end
+                end
+            end
+            return n
+        end
+
+        local before = owned()
+        local origin = root.CFrame
+        local spot = CFrame.lookAt(npc.Position + npc.CFrame.LookVector * 4 + Vector3.new(0, 1, 0), npc.Position)
+
+        for _, settle in ipairs({ 0.6, 1.2 }) do
+            root.CFrame = spot
+            root.AssemblyLinearVelocity = Vector3.zero
+            task.wait(settle)
+            GunBuy:FireServer(toolName, price)
+            local t0 = os.clock()
+            repeat task.wait(0.05) until owned() > before or os.clock() - t0 > 1.5
+            if owned() > before then break end
+        end
+
+        root.CFrame = origin
+        root.AssemblyLinearVelocity = Vector3.zero
+
+        if owned() > before then
+            notify("Bought " .. toolName)
+        else
+            notify("Purchase didn't go through")
+        end
+    end)
+
+    if not ok then warn("buyGun error: " .. tostring(err)) end
+    buying = false
+end
+
 -- infinite stamina: keyword scan on character + player values/attributes
 local staminaKeywords = { "stamina", "energy", "sprint", "endurance", "run", "dash", "fatigue" }
 local function matchesStamina(name)
@@ -754,15 +993,20 @@ local function crosshairDirection(origin)
     return d.Unit
 end
 
--- silent aim + no spread hook
-local okProj, Projectile = pcall(require, game:GetService("ReplicatedStorage").Modules.GunFramework.Modules.Projectile)
+-- silent aim + no spread + kill player hook
+local okProj, Projectile = pcall(require, ReplicatedStorage.Modules.GunFramework.Modules.Projectile)
 local originalNew, hook
 if okProj and Projectile then
     originalNew = Projectile.new
     hook = function(params)
         if params and params.Origin and params.Direction then
             local redirected = false
-            if CONFIG.SilentAim then
+            local kt = killTarget
+            if kt and kt.head and kt.head.Parent then
+                -- Kill Player: always straight at the selected target's head, walls don't matter here
+                params.Direction = (kt.head.Position - params.Origin).Unit
+                redirected = true
+            elseif CONFIG.SilentAim then
                 local target = getTarget()
                 if target and isAlive(target.player) then
                     local head = target.player.Character and target.player.Character:FindFirstChild("Head")
@@ -780,12 +1024,89 @@ if okProj and Projectile then
     end
     Projectile.new = hook
 else
-    warn("Projectile module not found, silent aim / no spread hook not installed")
+    warn("Projectile module not found, silent aim / no spread / kill player hook not installed")
+end
+
+-- player dropdown values
+local function playerNames()
+    local t = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then table.insert(t, p.Name) end
+    end
+    table.sort(t, function(a, b) return a:lower() < b:lower() end)
+    return t
+end
+
+-- auto farm puddle: walk to each Clean.1-8 part, instant-fire its prompt, loop
+local function getPuddleFolder()
+    local node = workspace
+    for _, seg in ipairs(PUDDLE_FOLDER_PATH) do
+        node = node and node:FindFirstChild(seg)
+        if not node then return nil end
+    end
+    return node
+end
+
+local function farmPuddleLoop(runId)
+    local function active() return CONFIG.AutoFarmPuddle and runId == farmRun end
+
+    farming = true
+    local folder = getPuddleFolder()
+    if not folder then
+        notify("Puddle folder not found")
+        CONFIG.AutoFarmPuddle = false
+        farming = false
+        return
+    end
+
+    while active() do
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (hum and root) or hum.Health <= 0 then
+            task.wait(0.5)
+        else
+            local puddles = {}
+            for _, part in ipairs(folder:GetChildren()) do
+                if part:IsA("BasePart") and part:FindFirstChildOfClass("ProximityPrompt") then
+                    table.insert(puddles, part)
+                end
+            end
+            if #puddles == 0 then
+                task.wait(1) -- all cleaned for now, wait for respawn
+            else
+                table.sort(puddles, function(a, b)
+                    return (a.Position - root.Position).Magnitude < (b.Position - root.Position).Magnitude
+                end)
+                local target = puddles[1]
+                hum:MoveTo(target.Position)
+
+                local t0 = os.clock()
+                while active() and target.Parent and (root.Position - target.Position).Magnitude > 6 and os.clock() - t0 < 10 do
+                    task.wait(0.1)
+                    char = LocalPlayer.Character
+                    root = char and char:FindFirstChild("HumanoidRootPart")
+                    hum = char and char:FindFirstChildOfClass("Humanoid")
+                    if not (hum and root) then break end
+                end
+
+                if active() and target.Parent and root then
+                    local pr = target:FindFirstChildOfClass("ProximityPrompt")
+                    if pr and (root.Position - target.Position).Magnitude <= (pr.MaxActivationDistance + 2) then
+                        pcall(fireproximityprompt, pr)
+                        task.wait(0.6) -- let the prompt's HoldDuration + server resolve before moving to the next
+                    end
+                end
+            end
+        end
+    end
+
+    farming = false
 end
 
 -- UI
 local Window = WindUI:CreateWindow({
-    Title = "SilentDemon 👿",
+    Title = "SilentDemon",
     Icon = "house",
     Author = ".ssgold",
     Folder = "SilentAim",
@@ -798,6 +1119,7 @@ local AimTab = Window:Tab({ Title = "Aimbot", Icon = "crosshair" })
 local GunTab = Window:Tab({ Title = "Gun Mods", Icon = "puzzle" })
 local PlayerTab = Window:Tab({ Title = "Player", Icon = "circle-user-round" })
 local VehicleTab = Window:Tab({ Title = "Vehicle", Icon = "car" })
+local ExtraTab = Window:Tab({ Title = "Extra", Icon = "zap" })
 local AutoTab = Window:Tab({ Title = "Auto", Icon = "bot" })
 
 AimTab:Toggle({
@@ -820,7 +1142,7 @@ AimTab:Slider({
 
 AimTab:Toggle({
     Title = "Wall Check",
-    Desc = "Only target players with line of sight. There is no wallbang so just leave this on.",
+    Desc = "Only target players with line of sight for Silent Aim. Overridden by Wallbang",
     Value = CONFIG.WallCheck,
     Callback = function(state)
         CONFIG.WallCheck = state
@@ -877,6 +1199,16 @@ GunTab:Toggle({
     Desc = "Shots go exactly where the crosshair points",
     Value = CONFIG.NoSpread,
     Callback = function(state) CONFIG.NoSpread = state end,
+})
+
+GunTab:Toggle({
+    Title = "Wallbang",
+    Desc = "Ignores your own wall check for Silent Aim/Kill Player targeting. Does not affect server-side hit validation",
+    Value = CONFIG.Wallbang,
+    Callback = function(state)
+        CONFIG.Wallbang = state
+        visCache = {}
+    end,
 })
 
 GunTab:Toggle({
@@ -944,6 +1276,13 @@ PlayerTab:Slider({
     Callback = function(value) CONFIG.TPWalkAmount = value end,
 })
 
+PlayerTab:Toggle({
+    Title = "Instant Proximity Prompt",
+    Desc = "Fires any prompt the instant you start holding it, skipping its hold duration",
+    Value = CONFIG.InstantPrompt,
+    Callback = function(state) CONFIG.InstantPrompt = state end,
+})
+
 VehicleTab:Toggle({
     Title = "Car Speed Boost",
     Desc = "Hold W: ramped forward boost. Hold S: hard brake",
@@ -978,9 +1317,84 @@ VehicleTab:Slider({
     Callback = function(value) CONFIG.CarBrake = value end,
 })
 
+local initialNames = playerNames()
+local lastSig = table.concat(initialNames, "|")
+
+local playerDropdown = ExtraTab:Dropdown({
+    Title = "Target Player",
+    Desc = "Refreshes automatically when players join or leave",
+    Values = #initialNames > 0 and initialNames or { "(no players)" },
+    Callback = function(value)
+        if type(value) == "table" then value = value.Title or value[1] end
+        selectedName = value
+    end,
+})
+
+ExtraTab:Button({
+    Title = "Kill Player",
+    Desc = "Equip a gun. Shoots the selected player from where you stand, no teleport, works even without line of sight. Press again to cancel",
+    Callback = function()
+        if killing then
+            killRun = killRun + 1
+            return
+        end
+        local p = selectedName and Players:FindFirstChild(selectedName)
+        if not p or p == LocalPlayer then
+            notify("Pick a player first")
+            return
+        end
+        task.spawn(killPlayerRun, p)
+    end,
+})
+
+ExtraTab:Button({
+    Title = "Buy Glock 17",
+    Desc = "TPs next to the gun store NPC, fires the buy remote, TPs you back. $1200",
+    Callback = function()
+        task.spawn(buyGun, "Glock17", 1200)
+    end,
+})
+
+AutoTab:Toggle({
+    Title = "Auto Farm Puddle",
+    Desc = "Walks to each cleaning puddle near the cleaning job and instant-fires its prompt",
+    Value = CONFIG.AutoFarmPuddle,
+    Callback = function(state)
+        CONFIG.AutoFarmPuddle = state
+        farmRun = farmRun + 1
+        if state then
+            task.spawn(farmPuddleLoop, farmRun)
+        end
+    end,
+})
+
+-- keep the dropdown in sync with the server list, checked on Heartbeat once per second
+local refreshTimer = 0
+bind(RunService.Heartbeat, function(dt)
+    refreshTimer = refreshTimer + dt
+    if refreshTimer < DROPDOWN_REFRESH then return end
+    refreshTimer = 0
+
+    local names = playerNames()
+    local sig = table.concat(names, "|")
+    if sig == lastSig then return end
+    lastSig = sig
+
+    if selectedName and not table.find(names, selectedName) then selectedName = nil end
+
+    pcall(function() playerDropdown:Refresh(#names > 0 and names or { "(no players)" }) end)
+    if selectedName then
+        pcall(function() playerDropdown:Select(selectedName) end)
+    end
+end)
+
 AimTab:Select()
 
 env.SilentAimCleanup = function()
+    killRun = killRun + 1
+    farmRun = farmRun + 1
+    killTarget = nil
+    pcall(function() RunService:UnbindFromRenderStep("SilentAimKillAim") end)
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     pcall(function() task.cancel(staminaTask) end)
     pcall(function() task.cancel(gunTask) end)
